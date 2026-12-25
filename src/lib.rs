@@ -225,6 +225,9 @@ pub enum SniffError {
     BruteforceFailed,
     /// The session key stopped decrypting the traffic.
     SessionKeyLost,
+    /// The game received packets that were never captured. Everything the server
+    /// sends after them is unreadable, so the connection is a lost cause.
+    PacketsLost,
 }
 
 impl fmt::Display for SniffError {
@@ -237,6 +240,7 @@ impl fmt::Display for SniffError {
             Self::SessionSeedMissing => write!(f, "no session seed found"),
             Self::BruteforceFailed => write!(f, "could not bruteforce the session key"),
             Self::SessionKeyLost => write!(f, "the session key stopped working"),
+            Self::PacketsLost => write!(f, "the capture is missing packets the game received"),
         }
     }
 }
@@ -255,6 +259,10 @@ pub enum KeyState {
 /// packets of at least [`MIN_ORACLE_BYTES`] count, since shorter ones fail for
 /// good keys too.
 const MAX_KEY_FAILURES: u32 = 3;
+
+/// How many packets in a row may come by with the same received one missing before
+/// it counts as lost. Until then it may just be late.
+const MAX_MISSING: u32 = 64;
 
 #[derive(Default)]
 pub struct GameSniffer {
@@ -277,6 +285,9 @@ pub struct GameSniffer {
     arcade_list: Option<AchievementList>,
     saw_handshake: bool,
     key_failures: u32,
+    /// The first received segment that is missing, and how many packets in a row
+    /// came by without it.
+    missing: Option<(u32, u32)>,
 }
 
 impl GameSniffer {
@@ -328,6 +339,7 @@ impl GameSniffer {
         self.arcade_list = None;
         self.saw_handshake = false;
         self.key_failures = 0;
+        self.missing = None;
     }
 
     /// Which key the sniffer is decrypting with.
@@ -358,11 +370,44 @@ impl GameSniffer {
         timestamp_ms: u64,
     ) -> Result<Option<GamePacket>, SniffError> {
         self.timestamp_ms = timestamp_ms;
-        let result = self.process_packet(bytes);
+        let result = self.process_packet(bytes).map_err(|error| match error {
+            // The seed was in there.
+            SniffError::SessionSeedMissing if self.missing_segment().is_some() => SniffError::PacketsLost,
+            error => error,
+        });
         if result.is_err() {
             self.reset();
         }
         result
+    }
+
+    /// The first segment the game received that wasn't captured. Without the
+    /// handshake some are missing anyway, since the capture started after them.
+    fn missing_segment(&self) -> Option<u32> {
+        if !self.saw_handshake {
+            return None;
+        }
+        self.sent_kcp.as_ref()?.missing_segment(self.recv_kcp.as_ref())
+    }
+
+    /// Give up on the connection once a received segment has been missing for long
+    /// enough that it isn't just late.
+    fn check_missing(&mut self) -> Result<(), SniffError> {
+        let Some(segment) = self.missing_segment() else {
+            self.missing = None;
+            return Ok(());
+        };
+        // A capture that lags behind still gets further.
+        let count = match self.missing {
+            Some((previous, count)) if previous == segment => count + 1,
+            _ => 1,
+        };
+        self.missing = Some((segment, count));
+        if count >= MAX_MISSING {
+            error!("The game received packets that were never captured");
+            return Err(SniffError::PacketsLost);
+        }
+        Ok(())
     }
 
     fn process_packet(&mut self, bytes: Vec<u8>) -> Result<Option<GamePacket>, SniffError> {
@@ -385,6 +430,7 @@ impl GameSniffer {
 
             ConnectionPacket::SegmentData(direction, kcp_seg) => {
                 let commands = self.receive_kcp_segment(direction, &kcp_seg)?;
+                self.check_missing()?;
                 Ok(Some(match commands {
                     Some(commands) => GamePacket::Commands(commands),
                     None => GamePacket::Connection(ConnectionPacket::SegmentData(

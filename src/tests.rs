@@ -225,3 +225,74 @@ fn an_arcade_achievement_counts_before_its_reward_is_claimed() {
     assert!(achievements[1].completed);
     assert!(!achievements[2].completed);
 }
+
+/// A KCP segment, in the game's format, with a body too short to be a command.
+fn segment(cmd: u8, sn: u32, una: u32) -> Vec<u8> {
+    let body: &[u8] = if cmd == 81 { &[0] } else { &[] };
+    let mut segment = vec![1, 0, 0, 0, 0, 0, 0, 0, cmd, 0, 0, 1, 0, 0, 0, 0];
+    for field in [sn, una, body.len() as u32] {
+        segment.extend_from_slice(&field.to_le_bytes());
+    }
+    segment.extend_from_slice(body);
+    segment
+}
+
+fn received_frame(payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::new();
+    etherparse::PacketBuilder::ethernet2([0; 6], [0; 6])
+        .ipv4([2, 2, 2, 2], [1, 1, 1, 1], 64)
+        .udp(PORTS[0], 5000)
+        .write(&mut frame, payload)
+        .unwrap();
+    frame
+}
+
+/// A connection where the server's segments in `captured` were captured, and the
+/// game acknowledged the first three of them.
+fn connection(handshake: bool, captured: &[u32]) -> GameSniffer {
+    let mut sniffer = sniffer();
+    if handshake {
+        sniffer.receive_packet(udp_frame(&0xFFu32.to_be_bytes())).unwrap();
+    }
+    for &sn in captured {
+        sniffer.receive_packet(received_frame(&segment(81, sn, 0))).unwrap();
+    }
+    sniffer.receive_packet(udp_frame(&segment(82, 0, 3))).unwrap();
+    sniffer
+}
+
+fn acknowledge_repeatedly(sniffer: &mut GameSniffer) -> Option<SniffError> {
+    (0..MAX_MISSING * 2).find_map(|_| sniffer.receive_packet(udp_frame(&segment(82, 0, 3))).err())
+}
+
+#[test]
+fn packets_only_the_game_received_are_lost() {
+    for captured in [&[0, 2][..], &[]] {
+        let mut sniffer = connection(true, captured);
+        assert_eq!(acknowledge_repeatedly(&mut sniffer), Some(SniffError::PacketsLost));
+    }
+}
+
+#[test]
+fn late_and_repeated_packets_are_not_lost() {
+    let mut sniffer = connection(true, &[2, 0, 0]);
+    assert_eq!(sniffer.missing_segment(), Some(1));
+    sniffer.receive_packet(received_frame(&segment(81, 1, 0))).unwrap();
+    assert_eq!(sniffer.missing_segment(), None);
+    assert_eq!(acknowledge_repeatedly(&mut sniffer), None);
+}
+
+#[test]
+fn a_capture_that_lags_behind_did_not_lose_packets() {
+    let mut sniffer = connection(true, &[]);
+    for sn in 0..MAX_MISSING * 2 {
+        sniffer.receive_packet(udp_frame(&segment(82, 0, sn + 3))).unwrap();
+        sniffer.receive_packet(received_frame(&segment(81, sn, 0))).unwrap();
+    }
+}
+
+#[test]
+fn a_capture_that_started_late_did_not_lose_packets() {
+    let mut sniffer = connection(false, &[2]);
+    assert_eq!(acknowledge_repeatedly(&mut sniffer), None);
+}
